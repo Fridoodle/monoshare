@@ -1,6 +1,6 @@
 # MonoShare
 
-Right-click file sharing for Windows. Pick **Share with MonoShare** on any file, and a link lands on your clipboard. Others download the file straight from your PC through a Cloudflare quick tunnel. No upload, no account, no window.
+Right-click file sharing for Windows. Pick **Share with MonoShare** on any file, and a link lands on your clipboard. Others download the file straight from your PC through a Cloudflare quick tunnel. No upload, no account, no window, 5mb ram usage.
 
 > Windows 11 x64. Built from the sharing feature of [MonoClip](https://github.com/Fridoodle/monoclip).
 
