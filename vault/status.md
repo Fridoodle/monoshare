@@ -28,4 +28,5 @@ description: What monoshare v0.1.0 does today, how it was verified, and what is 
 ## Not checked or not built
 - The look of the balloon notification on screen, and how Discord renders the embed.
 - Folder sharing, a top-level Windows 11 menu entry, and code signing.
+- The setup EXE was built but never run: install, the Program Files verb and uninstall are untested.
 - Fresh quick tunnels often answer HTTP 530 at first. The 3-attempt retry usually recovers, but one run failed all 3 attempts after many tunnels were opened in a row.
