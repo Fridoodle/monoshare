@@ -16,7 +16,7 @@ A stripped-down fork of MonoClip that keeps only file sharing and improves it. S
 - Entry point is the right-click menu only. No main window, no settings-first UX.
 - Any file type and any file size. MonoClip's 1 GB cap and its MP4 remux step do not apply.
 - Downloads are served from the sharer's PC through a Cloudflare quick tunnel. The sharer's IP stays hidden.
-- The number of connections is limited. MonoClip uses 6.
+- The number of concurrent file transfers is limited to 6 (see decisions, 2026-12-08).
 - Videos and images get a Discord and web preview (Open Graph tags, player or image).
 - Every other file type gets a simple page with a download button.
 - Same look as MonoClip: monochrome black and white, dark, calm.

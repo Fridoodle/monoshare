@@ -2,7 +2,7 @@ using System.Security.Cryptography;
 using System.Text.RegularExpressions;
 namespace Monoshare;
 
-public enum FileKind { Video, Image, Other }
+public enum FileKind { Video, Image, Audio, Other }
 
 internal static partial class SharePolicy
 {
@@ -25,6 +25,10 @@ internal static partial class SharePolicy
     public static int EmbedVideoBitrate(TimeSpan duration, long budget) => (int)Math.Clamp(budget * 8 / Math.Max(1, duration.TotalSeconds) - AudioOverhead, MinEmbedBitrate, 12_000_000);
     // Past this length even the lowest bitrate overshoots the budget: Discord would not play the copy, so none is made.
     public static bool FitsEmbed(TimeSpan duration, long budget) => duration > TimeSpan.Zero && duration.TotalSeconds * (MinEmbedBitrate + AudioOverhead) / 8 <= budget;
+    // Audio shares embed as a still picture with the sound (Discord plays og:video only, never og:audio).
+    // A still frame costs almost nothing, so the budget goes to 128 kbps AAC plus a margin for the picture and container.
+    public const int StillVideoBitrate = 64_000, StillAudioBytesPerSecond = 16_000;
+    public static bool FitsStill(TimeSpan duration, long budget) => duration > TimeSpan.Zero && duration.TotalSeconds * (StillVideoBitrate / 8 + StillAudioBytesPerSecond) <= budget;
     // Highest resolution that still looks clean at that bitrate (30 fps).
     public static int EmbedHeight(int bitrate) => bitrate >= 6_000_000 ? 1080 : bitrate >= 2_000_000 ? 720 : 540;
     // Upload speed from a finished transfer: short ones mostly measure latency and are ignored. The estimate
@@ -39,10 +43,11 @@ internal static partial class SharePolicy
 
     static readonly string[] VideoExtensions = [".mp4", ".m4v", ".mov", ".mkv", ".webm", ".avi", ".wmv"];
     static readonly string[] ImageExtensions = [".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".tif", ".tiff", ".heic"];
+    static readonly string[] AudioExtensions = [".mp3", ".m4a", ".aac", ".wav", ".flac", ".ogg", ".opus", ".wma"];
     public static FileKind Kind(string path)
     {
         var ext = Path.GetExtension(path).ToLowerInvariant();
-        return VideoExtensions.Contains(ext) ? FileKind.Video : ImageExtensions.Contains(ext) ? FileKind.Image : FileKind.Other;
+        return VideoExtensions.Contains(ext) ? FileKind.Video : ImageExtensions.Contains(ext) ? FileKind.Image : AudioExtensions.Contains(ext) ? FileKind.Audio : FileKind.Other;
     }
     // Only types every browser and Discord show are served inline. Everything else, including HTML and SVG,
     // is an attachment so a shared file can never run script on the link's origin.
@@ -54,7 +59,22 @@ internal static partial class SharePolicy
         ".png" => ("image/png", true),
         ".gif" => ("image/gif", true),
         ".webp" => ("image/webp", true),
+        ".mp3" => ("audio/mpeg", true),
+        ".m4a" => ("audio/mp4", true),
+        ".wav" => ("audio/wav", true),
+        ".flac" => ("audio/flac", true),
+        ".ogg" or ".opus" => ("audio/ogg", true),
         _ => ("application/octet-stream", false),
+    };
+    // Types a browser shows itself, served inline only for the page's View button (?view). The server sandboxes
+    // everything but PDF into an opaque origin, so shared HTML or SVG still cannot run script on the link's origin.
+    public static string? ViewType(string path) => Path.GetExtension(path).ToLowerInvariant() switch
+    {
+        ".pdf" => "application/pdf",
+        ".html" or ".htm" => "text/html",
+        ".svg" => "image/svg+xml",
+        ".txt" or ".md" or ".log" or ".csv" or ".json" or ".xml" or ".ini" or ".yml" or ".yaml" => "text/plain; charset=utf-8",
+        _ => null,
     };
     // Images Discord and browsers render directly as og:image (small enough for Discord's proxy to fetch quickly).
     public static bool DirectImage(string path, long size) => Mime(path) is (var type, true) && type.StartsWith("image/") && size <= 8L << 20;

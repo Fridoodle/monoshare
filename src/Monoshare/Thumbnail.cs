@@ -1,7 +1,8 @@
 using System.Runtime.InteropServices;
 namespace Monoshare;
 
-internal sealed record Jpeg(byte[] Bytes, int Width, int Height);
+// Pixels: the same picture as 32-bit BGRX rows (only when asked for), for the audio embed's still frame.
+internal sealed record Jpeg(byte[] Bytes, int Width, int Height, byte[]? Pixels = null);
 
 // Preview image for the share page: the Windows shell thumbnail (as in Explorer), encoded as JPEG with WIC.
 // Plain vtable calls: NativeAOT has no built-in COM interop. Null when Windows has no thumbnail for the file.
@@ -23,19 +24,19 @@ internal static unsafe class Thumbnail
     const int ThumbnailOnly = 0x8, BiggerSizeOk = 0x1; const uint Apartment = 0x2, InprocServer = 0x1, IgnoreAlpha = 2, NoCache = 2;
 
     // The shell thumbnail API needs an STA thread; the share flow runs elsewhere.
-    public static Task<Jpeg?> CreateAsync(string file, int size)
+    public static Task<Jpeg?> CreateAsync(string file, int size, bool pixels = false)
     {
         var done = new TaskCompletionSource<Jpeg?>(TaskCreationOptions.RunContinuationsAsynchronously);
         var thread = new Thread(() =>
         {
             int hr = CoInitializeEx(0, Apartment);
-            try { done.SetResult(Create(file, size)); } catch (Exception e) { done.SetException(e); } finally { if (hr >= 0) CoUninitialize(); }
+            try { done.SetResult(Create(file, size, pixels)); } catch (Exception e) { done.SetException(e); } finally { if (hr >= 0) CoUninitialize(); }
         }) { IsBackground = true, Name = "monoshare thumbnail" };
         thread.SetApartmentState(ApartmentState.STA); thread.Start();
         return done.Task;
     }
     static void** V(IntPtr com) => *(void***)com;
-    static Jpeg? Create(string file, int size)
+    static Jpeg? Create(string file, int size, bool pixels)
     {
         if (SHCreateItemFromParsingName(Path.GetFullPath(file), 0, in ImageFactory, out var factory) < 0 || factory == 0) return null;
         IntPtr bitmap = 0, wic = 0, source = 0, stream = 0, encoder = 0, frame = 0, options = 0;
@@ -47,6 +48,9 @@ internal static unsafe class Thumbnail
             // IWICImagingFactory::CreateBitmapFromHBITMAP = 21, CreateEncoder = 8.
             if (((delegate* unmanaged[Stdcall]<IntPtr, IntPtr, IntPtr, uint, IntPtr*, int>)V(wic)[21])(wic, bitmap, 0, IgnoreAlpha, &source) < 0) return null;
             uint width, height; if (((delegate* unmanaged[Stdcall]<IntPtr, uint*, uint*, int>)V(source)[3])(source, &width, &height) < 0) return null;
+            // IWICBitmapSource::CopyPixels = 7; IgnoreAlpha made the source 32bpp BGR.
+            byte[]? raw = pixels ? new byte[width * height * 4] : null;
+            if (raw != null) fixed (byte* at = raw) if (((delegate* unmanaged[Stdcall]<IntPtr, IntPtr, uint, uint, byte*, int>)V(source)[7])(source, 0, width * 4, (uint)raw.Length, at) < 0) return null;
             if (CreateStreamOnHGlobal(0, 1, out stream) < 0) return null;
             var container = JpegContainer; if (((delegate* unmanaged[Stdcall]<IntPtr, Guid*, Guid*, IntPtr*, int>)V(wic)[8])(wic, &container, null, &encoder) < 0) return null;
             // IWICBitmapEncoder: Initialize = 3, CreateNewFrame = 10, Commit = 11.
@@ -63,7 +67,7 @@ internal static unsafe class Thumbnail
             if (GetHGlobalFromStream(stream, out var global) < 0) return null;
             var bytes = new byte[length]; var data = GlobalLock(global);
             try { Marshal.Copy(data, bytes, 0, bytes.Length); } finally { GlobalUnlock(global); }
-            return new(bytes, (int)width, (int)height);
+            return new(bytes, (int)width, (int)height, raw);
         }
         finally
         {

@@ -3,7 +3,7 @@
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
 ## Project
-monoshare is a fully background Windows file sharer. The user right-clicks a file and picks Share. A notification appears, the link is copied to the clipboard, and others download the file straight from the sharer's PC through a Cloudflare quick tunnel. Videos and images get Discord and web previews. Other files get a download page. The look is MonoClip's monochrome style, and the app must stay ultra lightweight. It is a stripped-down fork of MonoClip's sharing feature. Full spec: `vault/spec.md`.
+monoshare is a fully background Windows file sharer. The user right-clicks a file and picks Share. A notification appears, the link is copied to the clipboard, and others download the file straight from the sharer's PC through a Cloudflare quick tunnel. Videos, images and audio get Discord and web previews. Other files get a download page. The look is MonoClip's monochrome style, and the app must stay ultra lightweight. It is a stripped-down fork of MonoClip's sharing feature. Full spec: `vault/spec.md`.
 
 ## Knowledge vault (read before working)
 `vault/` holds the project memory as plain markdown, and Obsidian opens the same files. The repo root is the Obsidian vault, and `.obsidian/app.json` hides code folders.
@@ -48,7 +48,7 @@ Port code from `C:\Users\Fritz\Projects\MonoClip-publish`, reading it at `origin
 - The Explorer context-menu verb starts `monoshare.exe --share "<path>"`. It is a classic verb under HKLM, because Windows 11's November 2026 menu ignores HKCU verbs. Running the EXE without arguments writes it after one UAC prompt. A top-level entry comes later.
 - One resident process (hidden message-only window, no tray icon) owns the share server and the tunnel. Later invocations hand their path to it over WM_COPYDATA. Sharing the same file again stops it, and the process exits when nothing is shared.
 - The local HTTP server on 127.0.0.1 streams the file from disk with Range support and a connection cap. A cloudflared quick tunnel exposes it, and the tunnel is reused between shares.
-- The page depends on file kind: video gets an OG player (plus a small Media Foundation MP4 copy for Discord when the original is too large), an image gets `og:image`, and anything else gets a download page.
+- The page depends on file kind: video gets an OG player (plus a small Media Foundation MP4 copy for Discord when the original is too large), an image gets `og:image`, audio gets an `<audio>` player plus a still-picture MP4 as `og:video` (Discord ignores `og:audio`), and anything else gets a download page.
 - The link is copied to the clipboard and a notification is shown.
 
 Remaining open items are in `vault/open-questions.md`.

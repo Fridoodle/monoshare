@@ -103,9 +103,11 @@ internal sealed class Sharer
         long size = new FileInfo(share.File).Length; var kind = SharePolicy.Kind(share.File);
         if (kind == FileKind.Other) return new(size, null, null, null, null);
         // A thumbnail that takes too long only costs the preview image, never the share.
-        var preview = kind == FileKind.Image && SharePolicy.DirectImage(share.File, size) ? Task.FromResult<Jpeg?>(null) : Thumbnail.CreateAsync(share.File, 1280);
+        // Audio: the cover art (when Windows has one) is also the embed's still frame, so it is kept small and raw.
+        var preview = kind == FileKind.Image && SharePolicy.DirectImage(share.File, size) ? Task.FromResult<Jpeg?>(null) : Thumbnail.CreateAsync(share.File, kind == FileKind.Audio ? 720 : 1280, kind == FileKind.Audio);
         Jpeg? jpeg; try { jpeg = await preview.WaitAsync(TimeSpan.FromSeconds(5), cancel); } catch (Exception e) when (e is not OperationCanceledException || !cancel.IsCancellationRequested) { jpeg = null; }
         if (kind == FileKind.Image) return new(size, jpeg, null, null, null);
+        if (kind == FileKind.Audio) return PrepareAudio(share, size, jpeg, budget, cancel);
         var video = EmbedCopy.Probe(share.File);
         if (video == null) return new(size, jpeg, null, null, null);
         // Small MP4s are embedded as they are. Others get a copy, unless even the lowest bitrate would not fit.
@@ -115,6 +117,18 @@ internal sealed class Sharer
         try { EmbedCopy.Create(share.File, copy, video.Duration, budget, cancel); return new(size, jpeg, video, SharePolicy.EmbedPath(share.Token), EmbedCopy.Probe(copy)); }
         catch (Exception e) when (e is not OperationCanceledException) { TryDelete(copy); share.Copy = null; return new(size, jpeg, video, null, null); }
     }
+    // The embed is the cover art (or a plain dark frame) with the sound, when it fits the budget.
+    static Prepared PrepareAudio(Share share, long size, Jpeg? cover, long budget, CancellationToken cancel)
+    {
+        if (EmbedCopy.ProbeAudio(share.File) is not { } duration) return new(size, cover, null, null, null);
+        var length = new VideoInfo(0, 0, duration);
+        if (!SharePolicy.FitsStill(duration, budget)) return new(size, cover, length, null, null);
+        int width = cover?.Pixels != null ? cover.Width : 640, height = cover?.Pixels != null ? cover.Height : 360;
+        var frame = EmbedCopy.ToNv12(cover?.Pixels ?? Enumerable.Repeat((byte)0x0c, width * height * 4).ToArray(), ref width, ref height);
+        Directory.CreateDirectory(Temp); var copy = Path.Combine(Temp, share.Token + ".embed.mp4"); share.Copy = copy;
+        try { EmbedCopy.CreateStill(share.File, copy, frame, width, height, cancel); return new(size, cover, length, SharePolicy.EmbedPath(share.Token), new(width, height, duration)); }
+        catch (Exception e) when (e is not OperationCanceledException) { TryDelete(copy); share.Copy = null; return new(size, cover, length, null, null); }
+    }
     static ShareRoute Route(Share share, string host, Prepared p)
     {
         var kind = SharePolicy.Kind(share.File); string file = host + SharePolicy.FilePath(share.Token, share.File);
@@ -122,9 +136,13 @@ internal sealed class Sharer
         string? embed = p.EmbedPath != null ? host + p.EmbedPath : null;
         // The page plays the original when browsers can, else the embed copy.
         string? player = kind != FileKind.Video ? null : SharePolicy.Mime(share.File).Type.StartsWith("video/") ? file : embed;
+        // Audio browsers play gets an audio player under the cover; other audio (WMA, AAC) plays from the embed copy.
+        string? audio = kind == FileKind.Audio && SharePolicy.Mime(share.File).Type.StartsWith("audio/") ? file : null;
+        if (kind == FileKind.Audio && audio == null) player = embed;
         var info = new SharePageInfo(Path.GetFileName(share.File), SharePage.Describe(p.Size, p.Video?.Duration, p.Video?.Width ?? 0, p.Video?.Height ?? 0),
             host + SharePolicy.PagePath(share.Token), file, image, p.Preview?.Width ?? 0, p.Preview?.Height ?? 0, player,
-            embed, p.Embed?.Width ?? 1280, p.Embed?.Height ?? 720, ShowImage: kind == FileKind.Image);
+            embed, p.Embed?.Width ?? 1280, p.Embed?.Height ?? 720, ShowImage: kind is FileKind.Image or FileKind.Audio, AudioUrl: audio,
+            ViewUrl: SharePolicy.ViewType(share.File) != null ? file + "?view" : null);
         return new(share.Token, share.File, System.Text.Encoding.UTF8.GetBytes(SharePage.Build(info)), p.Preview?.Bytes, share.Copy);
     }
 

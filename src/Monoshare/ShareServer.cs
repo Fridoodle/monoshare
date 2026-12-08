@@ -14,6 +14,8 @@ internal sealed class ShareServer : IDisposable
 {
     const int MaxHeaderBytes = 8192;
     static readonly TimeSpan IdleTimeout = TimeSpan.FromSeconds(15);
+    // A viewer that stops reading is dropped after this long, so it cannot hold a transfer slot forever.
+    readonly TimeSpan stallTimeout;
     // Swapped atomically: a stopped share is gone for every request that starts after Remove.
     volatile ShareRoute[] routes = [];
     // Per share: when it was last requested and how many file transfers are running (keeps a link alive while used).
@@ -24,7 +26,9 @@ internal sealed class ShareServer : IDisposable
     public int Port => ((IPEndPoint)listener.LocalEndpoint).Port;
     // Bytes and time of every file response that was sent completely (used to estimate the upload speed).
     public Action<long, TimeSpan>? Sent { get; set; }
-    public ShareServer(int maxConnections = SharePolicy.MaxConnections) => slots = new(maxConnections, maxConnections);
+    // Slots limit running file transfers, not connections: pages, previews and 404s never hold one, so nobody
+    // can block a share by opening idle connections, with or without the link.
+    public ShareServer(int maxConnections = SharePolicy.MaxConnections, TimeSpan? stallTimeout = null) { slots = new(maxConnections, maxConnections); this.stallTimeout = stallTimeout ?? TimeSpan.FromSeconds(30); }
     public void Add(ShareRoute route) { lock (clients) routes = [.. routes.Where(r => r.Token != route.Token), route]; activity.TryAdd(route.Token, new()); }
     public void Remove(string token) { lock (clients) routes = [.. routes.Where(r => r.Token != token)]; activity.TryRemove(token, out _); }
     // Time since the share's last request ended or started, and whether a transfer is running right now.
@@ -42,7 +46,6 @@ internal sealed class ShareServer : IDisposable
     async Task ServeAsync(TcpClient client)
     {
         lock (clients) { if (disposed) { client.Dispose(); return; } clients.Add(client); }
-        bool slot = slots.Wait(0);
         try
         {
             client.NoDelay = true; var stream = client.GetStream();
@@ -60,14 +63,11 @@ internal sealed class ShareServer : IDisposable
                     }
                 }
                 var head = Encoding.ASCII.GetString(buffer, 0, end); filled -= end + 4; Buffer.BlockCopy(buffer, end + 4, buffer, 0, filled);
-                // Protect the home upload: extra viewers retry later instead of splitting the bandwidth further.
-                // Answer only after reading the request; closing with unread data resets the connection.
-                if (!slot) { await WriteHead(stream, "503 Service Unavailable", [("Retry-After", "5")], 0, false); return; }
                 if (!await Respond(stream, head)) return;
             }
         }
         catch (Exception e) when (e is IOException or SocketException or OperationCanceledException or ObjectDisposedException) { }
-        finally { if (slot) slots.Release(); lock (clients) clients.Remove(client); client.Dispose(); }
+        finally { lock (clients) clients.Remove(client); client.Dispose(); }
     }
     // Returns whether the connection stays open for another request.
     async Task<bool> Respond(NetworkStream stream, string head)
@@ -94,25 +94,32 @@ internal sealed class ShareServer : IDisposable
                 var (type, inline) = SharePolicy.Mime(r.File);
                 // ?download on the page's button forces a save dialog even for types browsers would show.
                 bool download = request[1].EndsWith("?download", StringComparison.Ordinal);
+                // ?view on the page's View button shows PDF, HTML, SVG and text in the browser's own viewer.
+                if (request[1].EndsWith("?view", StringComparison.Ordinal) && SharePolicy.ViewType(r.File) is { } view)
+                    return await SendFile(stream, request[0], headers, r.File, view, SharePolicy.Disposition(r.File, true), keepAlive, use, sandbox: view != "application/pdf");
                 return await SendFile(stream, request[0], headers, r.File, type, SharePolicy.Disposition(r.File, inline && !download), keepAlive, use);
             }
         }
         await WriteHead(stream, "404 Not Found", [], 0, keepAlive); return keepAlive;
     }
     static void Touch(Activity? use) { if (use != null) Volatile.Write(ref use.Last, Environment.TickCount64); }
-    async Task<bool> SendFile(NetworkStream stream, string method, Dictionary<string, string> headers, string file, string type, string disposition, bool keepAlive, Activity? use)
+    async Task<bool> SendFile(NetworkStream stream, string method, Dictionary<string, string> headers, string file, string type, string disposition, bool keepAlive, Activity? use, bool sandbox = false)
     {
+        // Protect the home upload: extra viewers retry later instead of splitting the bandwidth further.
+        if (!slots.Wait(0)) { await WriteHead(stream, "503 Service Unavailable", [("Retry-After", "5")], 0, keepAlive); return keepAlive; }
         Touch(use); if (use != null) Interlocked.Increment(ref use.Open);
-        try { return await SendFileCore(stream, method, headers, file, type, disposition, keepAlive); }
-        finally { if (use != null) { Interlocked.Decrement(ref use.Open); Touch(use); } }
+        try { return await SendFileCore(stream, method, headers, file, type, disposition, keepAlive, sandbox); }
+        finally { slots.Release(); if (use != null) { Interlocked.Decrement(ref use.Open); Touch(use); } }
     }
-    async Task<bool> SendFileCore(NetworkStream stream, string method, Dictionary<string, string> headers, string file, string type, string disposition, bool keepAlive)
+    async Task<bool> SendFileCore(NetworkStream stream, string method, Dictionary<string, string> headers, string file, string type, string disposition, bool keepAlive, bool sandbox)
     {
         long length = new FileInfo(file).Length;
         var range = ParseRange(headers.GetValueOrDefault("Range"), length, out bool unsatisfiable);
         if (unsatisfiable) { await WriteHead(stream, "416 Range Not Satisfiable", [("Content-Range", $"bytes */{length}")], 0, keepAlive); return keepAlive; }
         var (start, last) = range ?? (0, length - 1); long count = length == 0 ? 0 : last - start + 1;
         List<(string, string)> extra = [("Content-Type", type), ("Accept-Ranges", "bytes"), ("Cache-Control", "no-store"), ("X-Content-Type-Options", "nosniff"), ("Content-Disposition", disposition)];
+        // Chrome's PDF viewer refuses sandboxed documents, so PDF (which cannot reach the page origin) is left out.
+        if (sandbox) extra.Add(("Content-Security-Policy", "sandbox allow-scripts"));
         if (range != null) extra.Add(("Content-Range", $"bytes {start}-{last}/{length}"));
         await WriteHead(stream, range != null ? "206 Partial Content" : "200 OK", extra, count, keepAlive);
         var clock = System.Diagnostics.Stopwatch.StartNew();
@@ -122,7 +129,7 @@ internal sealed class ShareServer : IDisposable
     async Task<bool> SendBytes(NetworkStream stream, string method, byte[] body, string type, bool keepAlive)
     {
         await WriteHead(stream, "200 OK", [("Content-Type", type), ("Cache-Control", "no-store"), ("X-Content-Type-Options", "nosniff"), ("Referrer-Policy", "no-referrer")], body.Length, keepAlive);
-        if (method == "GET") await stream.WriteAsync(body, stop.Token);
+        if (method == "GET") await Write(stream, body);
         return keepAlive;
     }
     async Task CopyFile(NetworkStream stream, string file, long start, long count)
@@ -133,7 +140,7 @@ internal sealed class ShareServer : IDisposable
         while (count > 0)
         {
             int n = await source.ReadAsync(buffer.AsMemory(0, (int)Math.Min(buffer.Length, count)), stop.Token); if (n == 0) throw new IOException("File is shorter than expected.");
-            await stream.WriteAsync(buffer.AsMemory(0, n), stop.Token); count -= n;
+            await Write(stream, buffer.AsMemory(0, n)); count -= n;
         }
     }
     async Task WriteHead(NetworkStream stream, string status, IEnumerable<(string Name, string Value)> headers, long contentLength, bool keepAlive)
@@ -141,7 +148,12 @@ internal sealed class ShareServer : IDisposable
         var text = new StringBuilder("HTTP/1.1 ").Append(status).Append("\r\n");
         foreach (var (name, value) in headers) text.Append(name).Append(": ").Append(value).Append("\r\n");
         text.Append("Content-Length: ").Append(contentLength).Append("\r\nConnection: ").Append(keepAlive ? "keep-alive" : "close").Append("\r\n\r\n");
-        await stream.WriteAsync(Encoding.ASCII.GetBytes(text.ToString()), stop.Token);
+        await Write(stream, Encoding.ASCII.GetBytes(text.ToString()));
+    }
+    async Task Write(NetworkStream stream, ReadOnlyMemory<byte> data)
+    {
+        using var stall = CancellationTokenSource.CreateLinkedTokenSource(stop.Token); stall.CancelAfter(stallTimeout);
+        await stream.WriteAsync(data, stall.Token);
     }
     // Single byte range per RFC 9110. Malformed or multi-range headers are ignored (full response).
     public static (long Start, long End)? ParseRange(string? header, long length, out bool unsatisfiable)

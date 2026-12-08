@@ -28,12 +28,20 @@ Test("only safe types are inline; names survive in headers", () =>
     Equal("attachment; filename=\"_ber _x_.zip\"; filename*=UTF-8''%C3%BCber%20%22x%22.zip", SharePolicy.Disposition(@"C:\d\über ""x"".zip", false));
     Equal("/t/file.zip", SharePolicy.FilePath("t", @"C:\a b\x.ZIP")); Equal("/t/file", SharePolicy.FilePath("t", @"C:\x.a b"));
     Equal(FileKind.Video, SharePolicy.Kind("x.mkv")); Equal(FileKind.Image, SharePolicy.Kind("x.HEIC")); Equal(FileKind.Other, SharePolicy.Kind("x.pdf"));
+    Equal(FileKind.Audio, SharePolicy.Kind("x.FLAC")); Equal(("audio/mpeg", true), SharePolicy.Mime("x.mp3")); Equal(("application/octet-stream", false), SharePolicy.Mime("x.wma"));
 });
 Test("embed copy only when the lowest bitrate fits the budget", () =>
 {
     True(SharePolicy.FitsEmbed(TimeSpan.FromSeconds(60), 10L << 20), "1 min fits 10 MB");
     True(!SharePolicy.FitsEmbed(TimeSpan.FromMinutes(10), 10L << 20), "10 min does not fit 10 MB");
     True(!SharePolicy.FitsEmbed(TimeSpan.Zero, 10L << 20), "unknown length never fits");
+    True(SharePolicy.FitsStill(TimeSpan.FromMinutes(4), 10L << 20), "4 min song fits 10 MB"); True(!SharePolicy.FitsStill(TimeSpan.FromMinutes(10), 10L << 20), "10 min song does not fit 10 MB");
+});
+Test("still frame converts BGRX to even-sized NV12", () =>
+{
+    int w = 3, h = 3; var px = new byte[3 * 3 * 4]; Array.Fill(px, (byte)255);
+    var nv12 = EmbedCopy.ToNv12(px, ref w, ref h); Equal(2, w); Equal(2, h); Equal(6, nv12.Length);
+    Equal(235, (int)nv12[0]); Equal(128, (int)nv12[4]); Equal(128, (int)nv12[5]);
 });
 Test("page escapes the name and tags what each kind needs", () =>
 {
@@ -43,6 +51,8 @@ Test("page escapes the name and tags what each kind needs", () =>
     True(html.Contains("file.mp4?download"), "download button missing");
     var plain = SharePage.Build(new("a.zip", "1 MB", "https://a/t", "https://a/t/file.zip"));
     True(!plain.Contains("og:video") && !plain.Contains("og:image") && !plain.Contains("<video"), "plain page has media tags");
+    var song = SharePage.Build(new("a.mp3", "3:00 · 5 MB", "https://a/t", "https://a/t/file.mp3", EmbedUrl: "https://a/t/embed.mp4", EmbedWidth: 720, EmbedHeight: 720, AudioUrl: "https://a/t/file.mp3"));
+    True(song.Contains("<audio src=\"https://a/t/file.mp3\"") && song.Contains("og:video\" content=\"https://a/t/embed.mp4"), "audio page lacks player or embed");
     Equal("1:05 · 1920×1080 · 1.5 MB", SharePage.Describe(1536 * 1024, TimeSpan.FromSeconds(65), 1920, 1080));
 });
 Test("server serves page, file with ranges, and 404 after stop", () =>
@@ -60,6 +70,10 @@ Test("server serves page, file with ranges, and 404 after stop", () =>
         Equal("application/octet-stream", full.Content.Headers.ContentType!.MediaType); Equal("attachment", full.Content.Headers.ContentDisposition!.DispositionType);
         Equal("über.bin", full.Content.Headers.ContentDisposition.FileNameStar);
         var part = Get("/tok/file.bin", "bytes=100-199"); Equal(206, (int)part.StatusCode); True(part.Content.ReadAsByteArrayAsync().Result.SequenceEqual(data[100..200]), "range differs");
+        Equal("attachment", Get("/tok/file.bin?view").Content.Headers.ContentDisposition!.DispositionType);
+        var html = Path.Combine(dir, "a.html"); File.WriteAllText(html, "<script>1</script>"); server.Add(new("h", html, [])); var view = Get("/h/file.html?view");
+        Equal("text/html", view.Content.Headers.ContentType!.MediaType); Equal("inline", view.Content.Headers.ContentDisposition!.DispositionType);
+        Equal("sandbox allow-scripts", view.Headers.GetValues("Content-Security-Policy").Single()); Equal("attachment", Get("/h/file.html").Content.Headers.ContentDisposition!.DispositionType);
         Equal(404, (int)Get("/tok/../file.bin").StatusCode); Equal(404, (int)Get("/other/file.bin").StatusCode); Equal(404, (int)Get("/tok/preview.jpg").StatusCode);
         server.Remove("tok");
         Equal(404, (int)Get("/tok").StatusCode); Equal(404, (int)Get("/tok/file.bin").StatusCode);
@@ -84,6 +98,28 @@ Test("server refuses bodies and other methods", () =>
     string Raw(string request) { using var c = new TcpClient("127.0.0.1", server.Port); var s = c.GetStream(); s.ReadTimeout = 3000; s.Write(Encoding.ASCII.GetBytes(request)); var b = new byte[256]; int n = s.Read(b); return Encoding.ASCII.GetString(b, 0, n); }
     True(Raw("POST /x HTTP/1.1\r\nHost: x\r\n\r\n").StartsWith("HTTP/1.1 405"), "POST not refused");
     True(Raw("GET /x HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n\r\n").StartsWith("HTTP/1.1 400"), "body not refused");
+});
+Test("idle connections hold no slot and a stalled download frees its slot", () =>
+{
+    var dir = Directory.CreateTempSubdirectory("monoshare-test").FullName;
+    try
+    {
+        var file = Path.Combine(dir, "big.bin"); File.WriteAllBytes(file, new byte[64 << 20]);
+        using var server = new ShareServer(1, TimeSpan.FromSeconds(1)); server.Start(); server.Add(new("tok", file, Encoding.UTF8.GetBytes("p")));
+        var idle = Enumerable.Range(0, 5).Select(_ => new TcpClient("127.0.0.1", server.Port)).ToList();
+        using var http = new HttpClient { BaseAddress = new($"http://127.0.0.1:{server.Port}") };
+        Equal("p", http.GetStringAsync("/tok").Result);
+        // Starts a download and never reads it: the server must drop it once its socket buffers are full.
+        using var stalled = new TcpClient("127.0.0.1", server.Port) { ReceiveBufferSize = 4096 };
+        stalled.GetStream().Write("GET /tok/file.bin HTTP/1.1\r\nHost: x\r\n\r\n"u8);
+        Thread.Sleep(300);
+        Equal(503, (int)http.Send(new(HttpMethod.Head, "/tok/file.bin")).StatusCode);
+        var deadline = DateTime.UtcNow.AddSeconds(15); int status;
+        while ((status = (int)http.Send(new(HttpMethod.Head, "/tok/file.bin")).StatusCode) == 503 && DateTime.UtcNow < deadline) Thread.Sleep(200);
+        Equal(200, status);
+        idle.ForEach(c => c.Dispose());
+    }
+    finally { Directory.Delete(dir, true); }
 });
 Test("fast start moves the index in front of the media", () =>
 {
@@ -112,6 +148,22 @@ if (args is ["--video", var video])
         var clock = System.Diagnostics.Stopwatch.StartNew(); var way = EmbedCopy.Create(video, copy, info.Duration, 10L << 20);
         var made = EmbedCopy.Probe(copy) ?? throw new Exception("copy unreadable"); Console.WriteLine($"     copy {made}, {new FileInfo(copy).Length / 1024} KB in {clock.ElapsedMilliseconds} ms ({way}), audio tracks: {AudioTracks(copy)}");
         File.Delete(copy);
+    });
+}
+// Native mode: audio probe, cover art and still-picture embed on a real audio file.
+if (args is ["--audio", var audio])
+{
+    Test("probe, cover and still embed of " + Path.GetFileName(audio), () =>
+    {
+        var length = EmbedCopy.ProbeAudio(audio) ?? throw new Exception("probe failed"); Console.WriteLine($"     {length}");
+        var cover = Thumbnail.CreateAsync(audio, 720, true).Result; Console.WriteLine(cover == null ? "     no cover" : $"     cover {cover.Width}x{cover.Height}");
+        int w = cover?.Pixels != null ? cover.Width : 640, h = cover?.Pixels != null ? cover.Height : 360;
+        var frame = EmbedCopy.ToNv12(cover?.Pixels ?? new byte[w * h * 4], ref w, ref h);
+        var copy = Path.Combine(Path.GetTempPath(), "monoshare-still-test.mp4"); var clock = System.Diagnostics.Stopwatch.StartNew();
+        EmbedCopy.CreateStill(audio, copy, frame, w, h);
+        var made = EmbedCopy.Probe(copy) ?? throw new Exception("copy unreadable"); Console.WriteLine($"     copy {made}, {new FileInfo(copy).Length / 1024} KB in {clock.ElapsedMilliseconds} ms, audio tracks: {AudioTracks(copy)}");
+        True(Math.Abs((made.Duration - length).TotalSeconds) < 2, "copy length differs"); True(AudioTracks(copy) == 1, "copy has no sound");
+        if (Environment.GetEnvironmentVariable("MONOSHARE_KEEP") == null) File.Delete(copy);
     });
 }
 Console.WriteLine(failed == 0 ? "All tests passed." : $"{failed} test(s) failed.");

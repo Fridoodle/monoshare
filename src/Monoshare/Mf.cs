@@ -11,6 +11,8 @@ internal static unsafe class Mf
     [DllImport("mfplat.dll")] public static extern int MFCreateMediaType(out IntPtr type);
     [DllImport("mfreadwrite.dll", CharSet = CharSet.Unicode)] public static extern int MFCreateSourceReaderFromURL(string url, IntPtr attributes, out IntPtr reader);
     [DllImport("mfreadwrite.dll", CharSet = CharSet.Unicode)] public static extern int MFCreateSinkWriterFromURL(string url, IntPtr byteStream, IntPtr attributes, out IntPtr writer);
+    [DllImport("mfplat.dll")] public static extern int MFCreateSample(out IntPtr sample);
+    [DllImport("mfplat.dll")] public static extern int MFCreateMemoryBuffer(uint length, out IntPtr buffer);
     [DllImport("mfplat.dll")] public static extern int MFCreateDXGIDeviceManager(out uint resetToken, out IntPtr manager);
     [DllImport("d3d11.dll")] public static extern int D3D11CreateDevice(IntPtr adapter, int driverType, IntPtr software, uint flags, IntPtr featureLevels, uint levels, uint sdkVersion, out IntPtr device, IntPtr featureLevel, IntPtr context);
     [DllImport("ole32.dll")] public static extern int PropVariantClear(PropVariant* value);
@@ -70,6 +72,21 @@ internal static unsafe class Mf
     // IMFSample (after IMFAttributes' 30 methods): SetSampleTime = 36, SetSampleDuration = 38.
     public static void SetSampleTime(IntPtr sample, long time) => Check(((delegate* unmanaged[Stdcall]<IntPtr, long, int>)Vtbl(sample)[36])(sample, time), "sample time");
     public static void SetSampleDuration(IntPtr sample, long duration) => Check(((delegate* unmanaged[Stdcall]<IntPtr, long, int>)Vtbl(sample)[38])(sample, duration), "frame duration");
+    // IMFSample::AddBuffer = 42. IMFMediaBuffer: Lock = 3, Unlock = 4, SetCurrentLength = 6.
+    public static void AddBuffer(IntPtr sample, IntPtr buffer) => Check(((delegate* unmanaged[Stdcall]<IntPtr, IntPtr, int>)Vtbl(sample)[42])(sample, buffer), "sample buffer");
+    public static IntPtr MemoryBuffer(byte[] data)
+    {
+        Check(MFCreateMemoryBuffer((uint)data.Length, out var buffer), "frame buffer");
+        try
+        {
+            byte* at; Check(((delegate* unmanaged[Stdcall]<IntPtr, byte**, uint*, uint*, int>)Vtbl(buffer)[3])(buffer, &at, null, null), "frame buffer lock");
+            data.CopyTo(new Span<byte>(at, data.Length));
+            Check(((delegate* unmanaged[Stdcall]<IntPtr, int>)Vtbl(buffer)[4])(buffer), "frame buffer unlock");
+            Check(((delegate* unmanaged[Stdcall]<IntPtr, uint, int>)Vtbl(buffer)[6])(buffer, (uint)data.Length), "frame buffer length");
+            return buffer;
+        }
+        catch { Marshal.Release(buffer); throw; }
+    }
 
     // Reader stream index and name of each audio track, in the order Media Foundation lists them.
     public static List<(uint Stream, string? Name)> AudioStreams(IntPtr reader)

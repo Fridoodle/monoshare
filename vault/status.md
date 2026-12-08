@@ -9,12 +9,15 @@ description: What monoshare v0.1.0 does today, how it was verified, and what is 
 - Pages by kind:
   - video: player, thumbnail `og:image`, `og:video`. A small MP4 is embedded as is; anything else gets the Media Foundation embed copy.
   - image: `og:image` is the image itself, or the shell thumbnail for HEIC, BMP, TIFF and images over 8 MB.
-  - other: a download page.
+  - audio: cover `og:image`, `<audio>` player, and an `og:video` still-picture MP4 (cover or dark frame plus 128 kbps AAC) when the song fits the budget.
+  - other: a download page. PDF, HTML, SVG and text files also get a View button (`?view`) that opens them in the browser.
 - Diagnostics: `%LOCALAPPDATA%\monoshare\log.txt` records tunnel probes and share errors. It is overwritten at every start.
 - cloudflared is pinned with SHA256 and downloaded to `%LOCALAPPDATA%\monoshare\tools`. MonoClip's existing copy is reused when present.
 
 ## Verified
-- Unit tests (`tests/Monoshare.Tests`) pass. `--video <file>` runs probe, thumbnail and embed copy on a real file.
+- Unit tests (`tests/Monoshare.Tests`) pass. `--video <file>` runs probe, thumbnail and embed copy on a real file. `--audio <file>` does the same for the still-picture audio embed.
+  - MP3, 3:28, with cover: 1.6 s, 4.6 MB. WAV, 6 s, no cover: dark frame, 0.3 s.
+  - Live MP3 share through a tunnel: page tags, `audio/mpeg` file, and the embed played and seeked in a browser with the cover as the frame.
   - MP4, 19 s: 1.3 s on the GPU, with sound.
   - MKV, 90 s: 5 s on the GPU, with sound.
 - Live run of the AOT EXE through a real tunnel, with MP4, PNG and ZIP:
@@ -26,7 +29,8 @@ description: What monoshare v0.1.0 does today, how it was verified, and what is 
   - the original file was untouched.
 
 ## Not checked or not built
-- The look of the balloon notification on screen, and how Discord renders the embed.
+- The View button (`?view`) is unit-tested only: no live tunnel run or browser check of PDF and sandboxed HTML yet.
+- The look of the balloon notification on screen, and how Discord renders the embed (including the audio still-picture embed).
 - Folder sharing, a top-level Windows 11 menu entry, and code signing.
 - The setup EXE was built but never run: install, the Program Files verb and uninstall are untested.
 - Fresh quick tunnels often answer HTTP 530 at first. The 3-attempt retry usually recovers, but one run failed all 3 attempts after many tunnels were opened in a row.
