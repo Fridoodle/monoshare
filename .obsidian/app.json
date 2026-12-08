@@ -1,0 +1,3 @@
+{
+  "userIgnoreFilters": ["src/", "tests/", "tools/", "dist/", "bin/", "obj/"]
+}
