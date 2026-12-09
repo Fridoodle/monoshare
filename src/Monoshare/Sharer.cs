@@ -5,11 +5,11 @@ namespace Monoshare;
 // All shares of this process. Runs on the host window's thread (Host.UiContext), so its state needs no locks.
 // Sharing a file starts a link that lives while it is used (SharePolicy.Expired); sharing the same file again stops it. One server and
 // one Cloudflare tunnel serve every share; each share has its own random path. When nothing is shared any
-// more the process exits, so nothing runs while idle.
+// more the process exits: after KeepTunnel while a tunnel is open (the next share skips the ~8 s new tunnel), else after IdleExit.
 internal sealed class Sharer
 {
     const int Attempts = 3;
-    static readonly TimeSpan IdleExit = TimeSpan.FromSeconds(10);
+    static readonly TimeSpan IdleExit = TimeSpan.FromSeconds(10), KeepTunnel = TimeSpan.FromMinutes(30);
     static readonly string Data = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "monoshare");
     // Only temporary files monoshare made itself live here (embed copies). The user's files are never deleted.
     static readonly string Temp = Path.Combine(Data, "share");
@@ -48,27 +48,32 @@ internal sealed class Sharer
     async Task StartAsync(Share share)
     {
         var name = Path.GetFileName(share.File); var cancel = share.Cancel.Token; Task<Prepared>? prepared = null;
+        // Set once the full page is in place (or never will be): page requests wait for it.
+        var finished = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         try
         {
             var local = server ??= StartServer();
-            // Feedback right away: the link takes 5-40 s, and a second click would stop the share.
+            // Feedback right away: a new tunnel takes ~8 s (much longer when Cloudflare answers 530), and a second click would stop the share.
             Host.Notify("Creating link…", CloudflaredTunnel.Installed ? name : $"{name} · first use: downloading Cloudflare's tunnel (about 55 MB)");
-            // Cloudflare needs about 6 s to assign a new link: prepare the preview in the meantime, not before.
+            // The preview is prepared while Cloudflare assigns the link, but the link never waits for it: until it is
+            // done the page is a plain one, and page requests wait for the full one (ShareServer.PageWait).
             var budget = SharePolicy.EmbedBudget(upload);
             prepared = Task.Run(() => PrepareAsync(share, budget, cancel), cancel);
+            var plain = new Prepared(new FileInfo(share.File).Length, null, null, null, null);
             for (int attempt = 1; ; attempt++)
             {
                 bool fresh = tunnel == null;
                 var t = await (tunnel ??= OpenTunnelAsync(local)).WaitAsync(cancel);
-                var p = await prepared;
                 // A re-share during the start stops it; its route must not come back after Stop removed it.
                 cancel.ThrowIfCancellationRequested();
-                local.Add(Route(share, t.PublicUrl, p));
+                local.Add(prepared.IsCompletedSuccessfully ? Route(share, t.PublicUrl, prepared.Result) : Route(share, t.PublicUrl, plain) with { Ready = finished.Task });
                 // Never ask for a brand-new host before Cloudflare has set it up (~1.5 s after registering):
                 // an early request makes the edge cache "no such tunnel" and answer 530 for up to 10+ s.
                 if (fresh) { var settle = t.RegisteredAt + TimeSpan.FromSeconds(2.5) - DateTime.UtcNow; if (settle > TimeSpan.Zero) await Task.Delay(settle, cancel); }
                 Log($"probing {t.PublicUrl} for {name} (attempt {attempt})");
-                var problem = await ProbeUntilReachableAsync(t.PublicUrl + SharePolicy.PagePath(share.Token), TimeSpan.FromSeconds(6), cancel);
+                // A cached 530 from an early hit lasts 10+ s, so a fresh host gets longer than that before it is replaced:
+                // every replacement costs another ~10 s and counts against Cloudflare's quick-tunnel rate limit.
+                var problem = await ProbeUntilReachableAsync(t.PublicUrl + SharePolicy.PagePath(share.Token), TimeSpan.FromSeconds(20), cancel);
                 Log(problem == null ? "reachable" : "probe failed: " + problem);
                 if (problem == null)
                 {
@@ -77,6 +82,7 @@ internal sealed class Sharer
                     bool copied = Host.CopyText(url);
                     Host.Notify(copied ? "Link copied" : "Link ready", copied ? $"{name} · stays online while people view it (20 min idle, max 24 h). Share it again to stop." : url);
                     _ = ExpireAsync(share);
+                    _ = FinishAsync(share, local, t.PublicUrl, prepared, finished);
                     return;
                 }
                 // The tunnel answers for no share any more: drop it (and the links through it), then try a new one.
@@ -87,12 +93,34 @@ internal sealed class Sharer
         }
         catch (Exception e)
         {
+            finished.TrySetResult();
             // Let a running embed copy finish first, otherwise it could recreate the file after cleanup.
             try { if (prepared != null) await prepared; } catch { }
             if (cancel.IsCancellationRequested) return; // Stopped on purpose; Stop already cleaned up.
             Log($"share failed for {name}: {e}");
             Stop(share); Host.Notify("Could not share " + name, e.Message, error: true);
         }
+    }
+
+    // Swaps in the page with preview and embed once they are ready. Runs on the host thread, like Stop, so a share
+    // stopped meanwhile is seen here and its route is not brought back.
+    async Task FinishAsync(Share share, ShareServer local, string host, Task<Prepared> prepared, TaskCompletionSource finished)
+    {
+        try
+        {
+            Prepared p;
+            try { p = await prepared; }
+            catch (Exception e)
+            {
+                // The plain page stays. A cancelled copy may be half written: never leave it behind.
+                if (share.Copy != null) TryDelete(share.Copy);
+                if (!share.Cancel.IsCancellationRequested) Log($"preview failed for {Path.GetFileName(share.File)}: {e}");
+                return;
+            }
+            if (share.Cancel.IsCancellationRequested) { if (share.Copy != null) TryDelete(share.Copy); return; }
+            local.Add(Route(share, host, p));
+        }
+        finally { finished.TrySetResult(); }
     }
 
     // Embed: what chat apps play as og:video (null: no player in the chat preview), and its size.
@@ -166,12 +194,12 @@ internal sealed class Sharer
         if (share.Copy != null) TryDelete(share.Copy);
         ExitWhenIdle();
     }
-    // Waits a moment so the last notification stays visible and a quick re-share reuses the tunnel.
+    // Waits so the last notification stays visible and the next share within KeepTunnel reuses the tunnel.
     public async void ExitWhenIdle()
     {
         if (shares.Count > 0) return;
         int version = ++idleVersion;
-        await Task.Delay(IdleExit);
+        await Task.Delay(tunnel is { IsFaulted: false, IsCanceled: false } ? KeepTunnel : IdleExit);
         if (shares.Count == 0 && version == idleVersion) Host.Quit();
     }
     public void Dispose()
@@ -194,7 +222,7 @@ internal sealed class Sharer
             // Not cancelled with the share that opened it: other shares may be waiting for the same tunnel.
             var t = await CloudflaredTunnel.StartAsync(local.Port, null, CancellationToken.None);
             // A tunnel that dies ends every share it carried; the next share opens a new one.
-            t.Exited += (_, _) => Host.Post(() => { if (tunnel is { IsCompletedSuccessfully: true } current && ReferenceEquals(current.Result, t)) CloseTunnel("Cloudflare closed the tunnel"); });
+            t.Exited += (_, _) => Host.Post(() => { if (tunnel is { IsCompletedSuccessfully: true } current && ReferenceEquals(current.Result, t)) CloseTunnel("Cloudflare closed the tunnel"); ExitWhenIdle(); });
             return t;
         }
         catch { Host.Post(() => tunnel = null); throw; }

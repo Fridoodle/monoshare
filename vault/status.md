@@ -33,4 +33,5 @@ description: What monoshare v0.2.0 does today, how it was verified, and what is 
 - The look of the balloon notification on screen, and how Discord renders the embed (including the audio still-picture embed).
 - Folder sharing, a top-level Windows 11 menu entry, and code signing.
 - The setup EXE was built but never run: install, the Program Files verb and uninstall are untested.
+- Link time (2026-12-09): a fresh tunnel takes ~8-10 s (5 s for Cloudflare to assign the host, 1 s to register, 2.5 s settle, probe). monoshare now keeps its tunnel 30 min after the last share like MonoClip, so a share within that window gets its link in ~0.5 s (live-checked). Live-checked: a warm-tunnel share of a 21 MB MKV copied the link in 0.5 s, and the page GET waited ~7 s for the embed copy, then carried `og:video`. The 20 s probe window is not checked against a real 530; a dead tunnel now takes up to ~90 s before the error.
 - Fresh quick tunnels often answer HTTP 530 at first. The 3-attempt retry usually recovers, but one run failed all 3 attempts after many tunnels were opened in a row.

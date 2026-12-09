@@ -14,3 +14,4 @@ Move a question to [[decisions]] once the user settles it, and delete it here.
 7. **Folders and multi-select.** Default for now: folders are refused, and each file of a multi-selection gets its own share. The user has not confirmed this. Should a folder be zipped on the fly?
 8. *(Settled 2026-12-08. See [[decisions]].)*
 9. **ILCompiler advisory.** SDK 10.0.401 pulls `Microsoft.DotNet.ILCompiler` 10.0.12, which has advisory GHSA-p3jp-9v83-76w9 (warning NU1903, allowed in the csproj). Update the SDK when a fixed version ships.
+10. *(Settled 2026-12-09. See [[decisions]].)*

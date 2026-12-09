@@ -46,7 +46,7 @@ Port code from `C:\Users\Fritz\Projects\MonoClip-publish`, reading it at `origin
 
 ## Architecture (settled 2026-12-08; see vault/decisions.md)
 - The Explorer context-menu verb starts `monoshare.exe --share "<path>"`. It is a classic verb under HKLM, because Windows 11's November 2026 menu ignores HKCU verbs. Running the EXE without arguments writes it after one UAC prompt. A top-level entry comes later.
-- One resident process (hidden message-only window, no tray icon) owns the share server and the tunnel. Later invocations hand their path to it over WM_COPYDATA. Sharing the same file again stops it, and the process exits when nothing is shared.
+- One resident process (hidden message-only window, no tray icon) owns the share server and the tunnel. Later invocations hand their path to it over WM_COPYDATA. Sharing the same file again stops it. When nothing is shared, the process keeps its tunnel warm for 30 min, then exits (10 s when no tunnel is open).
 - The local HTTP server on 127.0.0.1 streams the file from disk with Range support and a connection cap. A cloudflared quick tunnel exposes it, and the tunnel is reused between shares.
 - The page depends on file kind: video gets an OG player (plus a small Media Foundation MP4 copy for Discord when the original is too large), an image gets `og:image`, audio gets an `<audio>` player plus a still-picture MP4 as `og:video` (Discord ignores `og:audio`), and anything else gets a download page.
 - The link is copied to the clipboard and a notification is shown.

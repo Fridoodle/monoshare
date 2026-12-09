@@ -81,6 +81,19 @@ Test("server serves page, file with ranges, and 404 after stop", () =>
     }
     finally { Directory.Delete(dir, true); }
 });
+Test("a page GET waits for the full page; HEAD and the file do not", () =>
+{
+    using var server = new ShareServer(); server.Start();
+    var finished = new TaskCompletionSource();
+    server.Add(new("tok", Environment.ProcessPath!, Encoding.UTF8.GetBytes("plain"), Ready: finished.Task));
+    using var http = new HttpClient { BaseAddress = new($"http://127.0.0.1:{server.Port}") };
+    Equal(200, (int)http.Send(new HttpRequestMessage(HttpMethod.Head, "/tok")).StatusCode);
+    var range = new HttpRequestMessage(HttpMethod.Get, "/tok/file.exe"); range.Headers.TryAddWithoutValidation("Range", "bytes=0-9"); Equal(206, (int)http.Send(range).StatusCode);
+    var page = http.GetStringAsync("/tok");
+    Thread.Sleep(300); True(!page.IsCompleted, "page must wait while the full page is made");
+    server.Add(new("tok", Environment.ProcessPath!, Encoding.UTF8.GetBytes("full"))); finished.SetResult();
+    Equal("full", page.Result);
+});
 Test("links live 20 min after the last use, never past 24 h, and never end mid-download", () =>
 {
     True(!SharePolicy.Expired(TimeSpan.FromHours(3), TimeSpan.FromMinutes(19), false), "used 19 min ago must stay");

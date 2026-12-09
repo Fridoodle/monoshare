@@ -6,13 +6,16 @@ namespace Monoshare;
 
 // Everything served for one share: the page, the shared file itself, and optionally a preview image and a
 // smaller MP4 copy for chat embeds. File is the user's original and is only ever read.
-internal sealed record ShareRoute(string Token, string File, byte[] Html, byte[]? Jpeg = null, string? EmbedFile = null);
+// Ready: while it runs, the full route (preview, embed) is still being made and replaces this one when done.
+internal sealed record ShareRoute(string Token, string File, byte[] Html, byte[]? Jpeg = null, string? EmbedFile = null, Task? Ready = null);
 
 // Serves the shares on loopback. The tunnel connects from this PC, so no inbound firewall rule, port
 // forwarding or admin rights are needed, and the LAN never sees the port.
 internal sealed class ShareServer : IDisposable
 {
     const int MaxHeaderBytes = 8192;
+    // shortcut: Discord's crawler timeout is not documented; raise this if embeds of long preparations go missing.
+    static readonly TimeSpan PageWait = TimeSpan.FromSeconds(15);
     static readonly TimeSpan IdleTimeout = TimeSpan.FromSeconds(15);
     // A viewer that stops reading is dropped after this long, so it cannot hold a transfer slot forever.
     readonly TimeSpan stallTimeout;
@@ -82,6 +85,10 @@ internal sealed class ShareServer : IDisposable
         if (request[0] is not ("GET" or "HEAD")) { await WriteHead(stream, "405 Method Not Allowed", [("Allow", "GET, HEAD")], 0, false); return false; }
         var target = Encoding.UTF8.GetBytes(request[1].Split('?')[0]);
         bool Is(string path) => CryptographicOperations.FixedTimeEquals(target, Encoding.UTF8.GetBytes(path));
+        // The link is handed out before the preview is ready: a page GET (a chat crawler or a viewer) waits for it,
+        // so the first fetch already carries the embed. HEAD (the reachability probe) and the file itself never wait.
+        if (request[0] == "GET" && routes.FirstOrDefault(r => r.Ready is { IsCompleted: false } && (Is(SharePolicy.PagePath(r.Token)) || Is(SharePolicy.PagePath(r.Token) + "/"))) is { Ready: { } ready })
+            await Task.WhenAny(ready, Task.Delay(PageWait, stop.Token));
         foreach (var r in routes)
         {
             var use = activity.GetValueOrDefault(r.Token);
