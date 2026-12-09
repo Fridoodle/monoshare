@@ -1,7 +1,7 @@
 ---
-description: What monoshare v0.2.0 does today, how it was verified, and what is not built or not checked yet.
+description: What monoshare v0.3.0 does today, how it was verified, and what is not built or not checked yet.
 ---
-# Status (2026-12-08, v0.2.0)
+# Status (2026-12-09, v0.3.0)
 
 ## Built
 - `src/Monoshare`: one NativeAOT EXE. Running it with no arguments registers the Explorer verb **Share with monoshare** for all users (HKLM, one UAC prompt). `--unregister` removes the verb.
