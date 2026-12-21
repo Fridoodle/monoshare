@@ -38,11 +38,26 @@ internal sealed class Sharer
     {
         string file;
         try { file = Path.GetFullPath(path); } catch (Exception e) when (e is ArgumentException or NotSupportedException or PathTooLongException) { Host.Notify("Could not share", "Invalid path.", error: true); ExitWhenIdle(); return; }
-        if (shares.TryGetValue(file, out var running)) { Stop(running); Host.Notify(running.Live ? "Stopped sharing" : "Share cancelled", Path.GetFileName(file)); return; }
+        if (shares.TryGetValue(file, out var running))
+        {
+            if (!running.Live) Pending(running, "Still creating link…");
+            else { Stop(running); Host.Notify("Stopped sharing", Path.GetFileName(file)); }
+            return;
+        }
         if (Directory.Exists(file)) { Host.Notify("Could not share", "Folders cannot be shared. Share a file or a ZIP.", error: true); ExitWhenIdle(); return; }
         if (!System.IO.File.Exists(file)) { Host.Notify("Could not share", "File not found: " + Path.GetFileName(file), error: true); ExitWhenIdle(); return; }
         var share = new Share(file, SharePolicy.NewToken()); shares[file] = share;
         _ = StartAsync(share);
+    }
+
+    void Pending(Share share, string title)
+    {
+        Host.Notify(title, "Click here to cancel.\n" + Path.GetFileName(share.File), click: () =>
+        {
+            if (share.Live || share.Cancel.IsCancellationRequested) return;
+            Stop(share);
+            Host.Notify("Share cancelled", Path.GetFileName(share.File));
+        });
     }
 
     async Task StartAsync(Share share)
@@ -52,9 +67,8 @@ internal sealed class Sharer
         var finished = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         try
         {
+            Pending(share, CloudflaredTunnel.Installed ? "Creating link…" : "Downloading cloudflared (55 MB)…");
             var local = server ??= StartServer();
-            // Feedback right away: a new tunnel takes ~8 s (much longer when Cloudflare answers 530), and a second click would stop the share.
-            Host.Notify("Creating link…", CloudflaredTunnel.Installed ? name : $"{name} · first use: downloading Cloudflare's tunnel (about 55 MB)");
             // The preview is prepared while Cloudflare assigns the link, but the link never waits for it: until it is
             // done the page is a plain one, and page requests wait for the full one (ShareServer.PageWait).
             var budget = SharePolicy.EmbedBudget(upload);
@@ -62,44 +76,88 @@ internal sealed class Sharer
             var plain = new Prepared(new FileInfo(share.File).Length, null, null, null, null);
             for (int attempt = 1; ; attempt++)
             {
-                bool fresh = tunnel == null;
-                var t = await (tunnel ??= OpenTunnelAsync(local)).WaitAsync(cancel);
-                // A re-share during the start stops it; its route must not come back after Stop removed it.
+                if (tunnel is { IsFaulted: true } or { IsCanceled: true }) tunnel = null;
+                var opening = tunnel ??= OpenTunnelAsync(local, attempt > 1);
+                CloudflaredTunnel t;
+                try { t = await opening.WaitAsync(cancel); }
+                catch (Exception e) when (!cancel.IsCancellationRequested)
+                {
+                    if (tunnel == opening) tunnel = null;
+                    Log($"tunnel startup {attempt}: {e.Message}");
+                    if (attempt == Attempts || !Retryable(e)) throw;
+                    Pending(share, $"Retrying connection ({attempt + 1}/{Attempts})…");
+                    await Task.Delay(TimeSpan.FromSeconds(2 * attempt), cancel);
+                    continue;
+                }
                 cancel.ThrowIfCancellationRequested();
                 local.Add(prepared.IsCompletedSuccessfully ? Route(share, t.PublicUrl, prepared.Result) : Route(share, t.PublicUrl, plain) with { Ready = finished.Task });
                 // Never ask for a brand-new host before Cloudflare has set it up (~1.5 s after registering):
                 // an early request makes the edge cache "no such tunnel" and answer 530 for up to 10+ s.
-                if (fresh) { var settle = t.RegisteredAt + TimeSpan.FromSeconds(2.5) - DateTime.UtcNow; if (settle > TimeSpan.Zero) await Task.Delay(settle, cancel); }
+                var settle = t.RegisteredAt + TimeSpan.FromSeconds(2.5) - DateTime.UtcNow;
+                if (settle > TimeSpan.Zero) await Task.Delay(settle, cancel);
                 Log($"probing {t.PublicUrl} for {name} (attempt {attempt})");
-                // A cached 530 from an early hit lasts 10+ s, so a fresh host gets longer than that before it is replaced:
-                // every replacement costs another ~10 s and counts against Cloudflare's quick-tunnel rate limit.
-                var problem = await ProbeUntilReachableAsync(t.PublicUrl + SharePolicy.PagePath(share.Token), TimeSpan.FromSeconds(20), cancel);
+                Pending(share, $"Checking link ({attempt}/{Attempts})…");
+                // Cloudflare can register a tunnel a full minute before its DNS record propagates.
+                var limit = TimeSpan.FromSeconds(80);
+                using var checking = CancellationTokenSource.CreateLinkedTokenSource(cancel, t.Closed);
+                var check = ProbeUntilReachableAsync(t.PublicUrl + SharePolicy.PagePath(share.Token), limit, checking.Token);
+                if (await Task.WhenAny(check, Task.Delay(8000, cancel)) != check && !cancel.IsCancellationRequested)
+                    Pending(share, "Waiting for Cloudflare…");
+                string? problem;
+                try { problem = await check; }
+                catch (OperationCanceledException) when (t.Closed.IsCancellationRequested) { problem = "tunnel closed"; }
+                cancel.ThrowIfCancellationRequested();
+                if (opening != tunnel || t.HasExited) problem = "tunnel closed";
                 Log(problem == null ? "reachable" : "probe failed: " + problem);
                 if (problem == null)
                 {
                     share.Live = true;
                     var url = t.PublicUrl + SharePolicy.PagePath(share.Token);
                     bool copied = Host.CopyText(url);
-                    Host.Notify(copied ? "Link copied" : "Link ready", copied ? $"{name} · stays online while people view it (20 min idle, max 24 h). Share it again to stop." : url);
+                    Log(copied ? "link copied" : "clipboard unavailable");
+                    if (copied) Host.Notify("Link copied", $"{name}\nShare again to stop. Expires after 20 min idle or 24 h total.");
+                    else RetryCopy(share, url);
                     _ = ExpireAsync(share);
                     _ = FinishAsync(share, local, t.PublicUrl, prepared, finished);
                     return;
                 }
-                // The tunnel answers for no share any more: drop it (and the links through it), then try a new one.
-                if (tunnel is { IsCompletedSuccessfully: true } current && ReferenceEquals(current.Result, t)) CloseTunnel("the Cloudflare link stopped working");
+                if (opening == tunnel)
+                {
+                    // One local probe failure must never revoke other people's working links.
+                    if (!t.HasExited && shares.Values.Any(s => s.Live))
+                        throw new IOException($"Could not verify the link ({problem}). Try again.");
+                    CloseTunnel("the Cloudflare link stopped working");
+                }
                 if (attempt == Attempts) throw new InvalidOperationException($"Cloudflare did not provide a working link ({problem}). Try again in a few minutes.");
+                Pending(share, $"Retrying link ({attempt + 1}/{Attempts})…");
                 await Task.Delay(TimeSpan.FromSeconds(2), cancel);
             }
         }
         catch (Exception e)
         {
-            finished.TrySetResult();
-            // Let a running embed copy finish first, otherwise it could recreate the file after cleanup.
-            try { if (prepared != null) await prepared; } catch { }
-            if (cancel.IsCancellationRequested) return; // Stopped on purpose; Stop already cleaned up.
+            if (cancel.IsCancellationRequested) return;
             Log($"share failed for {name}: {e}");
             Stop(share); Host.Notify("Could not share " + name, e.Message, error: true);
         }
+        finally
+        {
+            if (!share.Live)
+            {
+                finished.TrySetResult();
+                try { if (prepared != null) await prepared; } catch { }
+                if (share.Copy != null) TryDelete(share.Copy);
+            }
+        }
+    }
+
+    void RetryCopy(Share share, string url)
+    {
+        Host.Notify("Clipboard busy", "Click here to copy the link again.", click: () =>
+        {
+            if (share.Cancel.IsCancellationRequested) return;
+            if (Host.CopyText(url)) Host.Notify("Link copied", Path.GetFileName(share.File));
+            else RetryCopy(share, url);
+        });
     }
 
     // Swaps in the page with preview and embed once they are ready. Runs on the host thread, like Stop, so a share
@@ -215,17 +273,21 @@ internal sealed class Sharer
         var next = SharePolicy.UpdateUploadEstimate(upload, bytes, elapsed); if (next == upload) return; upload = next;
         try { Directory.CreateDirectory(Data); System.IO.File.WriteAllText(UploadFile, ((long)next).ToString(System.Globalization.CultureInfo.InvariantCulture)); } catch (IOException) { } catch (UnauthorizedAccessException) { }
     }
-    async Task<CloudflaredTunnel> OpenTunnelAsync(ShareServer local)
+    internal static bool Retryable(Exception e) => e is IOException or TimeoutException or TaskCanceledException
+        or HttpRequestException { StatusCode: null or >= HttpStatusCode.InternalServerError };
+
+    async Task<CloudflaredTunnel> OpenTunnelAsync(ShareServer local, bool useTcp)
     {
-        try
+        // Other shares may still need this connection if the initiating share cancels.
+        var t = await CloudflaredTunnel.StartAsync(local.Port, Log, CancellationToken.None, useTcp);
+        t.Exited += (_, _) => Host.Post(() =>
         {
-            // Not cancelled with the share that opened it: other shares may be waiting for the same tunnel.
-            var t = await CloudflaredTunnel.StartAsync(local.Port, null, CancellationToken.None);
-            // A tunnel that dies ends every share it carried; the next share opens a new one.
-            t.Exited += (_, _) => Host.Post(() => { if (tunnel is { IsCompletedSuccessfully: true } current && ReferenceEquals(current.Result, t)) CloseTunnel("Cloudflare closed the tunnel"); ExitWhenIdle(); });
-            return t;
-        }
-        catch { Host.Post(() => tunnel = null); throw; }
+            if (tunnel is not { IsCompletedSuccessfully: true } current || current.Result != t) return;
+            CloseTunnel("Cloudflare closed the tunnel");
+            ExitWhenIdle();
+        });
+        if (t.HasExited) { t.Dispose(); throw new IOException("Cloudflare closed the tunnel during startup."); }
+        return t;
     }
     // Drops the tunnel. Live shares had links through it, so they end too (reason: why, for their notification).
     void CloseTunnel(string? reason)
@@ -237,23 +299,34 @@ internal sealed class Sharer
     }
     static void TryDelete(string path) { try { System.IO.File.Delete(path); } catch (IOException) { } catch (UnauthorizedAccessException) { } }
 
-    // Checks the route through Cloudflare without looking up the brand-new host name: connect to the
-    // edge addresses of trycloudflare.com and let TLS/Host select the tunnel. IPv4 and IPv6 are probed
-    // in parallel and must each answer twice in a row. Returns null when reachable, else the last problem.
-    static async Task<string?> ProbeUntilReachableAsync(string url, TimeSpan limit, CancellationToken cancel)
+    // Require two successful responses on one working network path. A broken IPv6
+    // connection must not stall a successful IPv4 check (or vice versa).
+    internal static async Task<string?> ProbeUntilReachableAsync(string url, TimeSpan limit, CancellationToken cancel)
     {
-        IPAddress[] edge;
-        try { edge = await Dns.GetHostAddressesAsync("trycloudflare.com", cancel); } catch (SocketException) { return null; }
-        var families = edge.GroupBy(a => a.AddressFamily).Select(g => g.ToArray()).ToList();
-        if (families.Count == 0) return null;
-        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancel); deadline.CancelAfter(limit);
-        var results = await Task.WhenAll(families.Select(f => FamilyAsync(f, url, deadline.Token)));
-        cancel.ThrowIfCancellationRequested();
-        // A family that never connects (no IPv6 on this network) is not required.
-        if (results.All(r => !r.Usable)) return null;
-        return results.FirstOrDefault(r => r.Usable && !r.Ok).Detail;
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancel);
+        deadline.CancelAfter(limit);
+        try
+        {
+            var edge = await Dns.GetHostAddressesAsync("trycloudflare.com", deadline.Token);
+            var pending = edge.GroupBy(a => a.AddressFamily)
+                .Select(g => FamilyAsync(g.ToArray(), url, deadline.Token)).ToList();
+            string problem = "no Cloudflare addresses";
+            while (pending.Count > 0)
+            {
+                var done = await Task.WhenAny(pending);
+                pending.Remove(done);
+                var result = await done;
+                cancel.ThrowIfCancellationRequested();
+                if (result == null) return null;
+                problem = result;
+            }
+            return problem;
+        }
+        catch (SocketException e) { return e.Message; }
+        catch (OperationCanceledException) when (!cancel.IsCancellationRequested) { return "timeout"; }
+        finally { deadline.Cancel(); }
     }
-    static async Task<(bool Ok, bool Usable, string? Detail)> FamilyAsync(IPAddress[] addresses, string url, CancellationToken token)
+    static async Task<string?> FamilyAsync(IPAddress[] addresses, string url, CancellationToken token)
     {
         int streak = 0, connectFailures = 0; bool responded = false; string last = "no response";
         try
@@ -261,19 +334,19 @@ internal sealed class Sharer
             while (true)
             {
                 var (ok, answered, detail) = await ProbeAsync(addresses, url, token);
-                if (answered) responded = true; else if (++connectFailures >= 3 && !responded) return (false, false, detail);
+                if (answered) responded = true; else if (++connectFailures >= 3 && !responded) return detail;
                 streak = ok ? streak + 1 : 0; if (!ok) last = detail;
-                if (streak >= 2) return (true, true, null);
-                await Task.Delay(250, token);
+                if (streak >= 2) return null;
+                await Task.Delay(ok ? 250 : 1000, token);
             }
         }
-        catch (OperationCanceledException) { return (false, responded || connectFailures < 3, last); }
+        catch (OperationCanceledException) { return last; }
     }
     static async Task<(bool Ok, bool Responded, string Detail)> ProbeAsync(IPAddress[] addresses, string url, CancellationToken cancel)
     {
         using var handler = new SocketsHttpHandler
         {
-            PooledConnectionLifetime = TimeSpan.Zero, ConnectTimeout = TimeSpan.FromSeconds(4),
+            UseProxy = false, AllowAutoRedirect = false, PooledConnectionLifetime = TimeSpan.Zero, ConnectTimeout = TimeSpan.FromSeconds(4),
             ConnectCallback = async (_, token) =>
             {
                 var socket = new Socket(addresses[0].AddressFamily, SocketType.Stream, ProtocolType.Tcp) { NoDelay = true };

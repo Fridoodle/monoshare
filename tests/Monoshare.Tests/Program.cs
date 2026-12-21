@@ -21,6 +21,34 @@ Test("tunnel host is found, API host is not", () =>
     Equal<string?>("https://brave-cat-tree.trycloudflare.com", SharePolicy.FindQuickTunnelUrl("INF |  https://Brave-Cat-Tree.trycloudflare.com   |"));
     Equal<string?>(null, SharePolicy.FindQuickTunnelUrl("ERR failed: Post \"https://api.trycloudflare.com/tunnel\""));
 });
+Test("tunnel needs both registration and URL in either stream order", () =>
+{
+    const string url = "https://one-two.trycloudflare.com", registered = "INF Registered tunnel connection";
+    foreach (var first in new[] { url, registered })
+    {
+        var startup = new CloudflaredTunnel.Startup();
+        Equal<string?>(null, startup.Read(first));
+        Equal(url, startup.Read(first == url ? registered : url));
+    }
+    True(Sharer.Retryable(new TimeoutException()), "startup timeout should retry");
+    True(Sharer.Retryable(new IOException()), "early exit should retry");
+    True(!Sharer.Retryable(new HttpRequestException("limited", null, HttpStatusCode.TooManyRequests)), "respect rate limits");
+    True(!Sharer.Retryable(new InvalidDataException()), "checksum failure should stop");
+});
+if (Environment.GetEnvironmentVariable("MONOSHARE_TEST_TUNNEL") is { } transport)
+    Test("live tunnel serves a synthetic page", () =>
+    {
+        using var server = new ShareServer();
+        server.Start();
+        var token = SharePolicy.NewToken();
+        server.Add(new(token, "", "test"u8.ToArray()));
+        using var tunnel = CloudflaredTunnel.StartAsync(server.Port, Console.WriteLine, default, transport == "http2").GetAwaiter().GetResult();
+        Thread.Sleep(2500);
+        var url = tunnel.PublicUrl + SharePolicy.PagePath(token);
+        Equal<string?>(null, Sharer.ProbeUntilReachableAsync(url, TimeSpan.FromSeconds(80), default).GetAwaiter().GetResult());
+        using var http = new HttpClient();
+        Equal("test", http.GetStringAsync(url).GetAwaiter().GetResult());
+    });
 Test("only safe types are inline; names survive in headers", () =>
 {
     Equal(("video/mp4", true), SharePolicy.Mime("a.MP4")); Equal(("image/png", true), SharePolicy.Mime("a.png"));

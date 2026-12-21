@@ -15,30 +15,54 @@ internal sealed class CloudflaredTunnel : IDisposable
     readonly Process process; readonly IntPtr job; readonly Queue<string> log = new(); bool disposed;
     public string PublicUrl { get; private set; } = "";
     public DateTime RegisteredAt { get; private set; }
+    readonly CancellationTokenSource closed = new();
+    public CancellationToken Closed => closed.Token;
+    public bool HasExited => process.HasExited;
     public event EventHandler? Exited;
 
     CloudflaredTunnel(Process process, IntPtr job) { this.process = process; this.job = job; }
 
-    public static async Task<CloudflaredTunnel> StartAsync(int port, Action<string>? progress, CancellationToken cancel)
+    public static async Task<CloudflaredTunnel> StartAsync(int port, Action<string>? progress, CancellationToken cancel, bool useTcp = false)
     {
         var exe = await EnsureBinaryAsync(progress, cancel);
         progress?.Invoke("Requesting link…");
         var info = new ProcessStartInfo(exe) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardError = true, RedirectStandardOutput = true, WorkingDirectory = Path.GetDirectoryName(exe)! };
         foreach (var arg in new[] { "tunnel", "--no-autoupdate", "--url", $"http://127.0.0.1:{port}" }) info.ArgumentList.Add(arg);
+        if (useTcp) { info.ArgumentList.Add("--protocol"); info.ArgumentList.Add("http2"); }
         var process = new Process { StartInfo = info, EnableRaisingEvents = true };
         var job = KillOnCloseJob();
         var tunnel = new CloudflaredTunnel(process, job);
-        var ready = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously); string? url = null;
+        var ready = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var startup = new Startup();
+        async Task MissingUrlAsync()
+        {
+            // Allow stdout to catch up with stderr, without spending the entire startup
+            // timeout on a connection that registered without a usable hostname.
+            await Task.Delay(2000).ConfigureAwait(false);
+            ready.TrySetException(new IOException("Cloudflare registered without a usable link."));
+        }
         DataReceivedEventHandler onLine = (_, e) =>
         {
             if (e.Data is not { } line) return;
-            lock (tunnel.log) { tunnel.log.Enqueue(line); while (tunnel.log.Count > 20) tunnel.log.Dequeue(); }
-            url ??= SharePolicy.FindQuickTunnelUrl(line);
-            // The host is assigned before the edge accepts traffic; wait for a registered connection.
-            if (url != null && line.Contains("Registered tunnel connection", StringComparison.OrdinalIgnoreCase)) ready.TrySetResult(url);
+            lock (tunnel.log)
+            {
+                tunnel.log.Enqueue(line);
+                while (tunnel.log.Count > 20) tunnel.log.Dequeue();
+                if (ready.Task.IsCompleted) return;
+                bool registered = startup.Registered;
+                if (startup.Read(line) is { } url) ready.TrySetResult(url);
+                else if (!registered && startup.Registered) _ = MissingUrlAsync();
+            }
         };
         process.ErrorDataReceived += onLine; process.OutputDataReceived += onLine;
-        process.Exited += (_, _) => { ready.TrySetException(new InvalidOperationException(tunnel.ExitReason())); tunnel.Exited?.Invoke(tunnel, EventArgs.Empty); };
+        process.Exited += (_, _) =>
+        {
+            tunnel.closed.Cancel();
+            // Drain both redirected streams before classifying a fast exit (especially HTTP 429).
+            try { process.WaitForExit(); } catch (InvalidOperationException) { return; }
+            ready.TrySetException(tunnel.ExitReason());
+            tunnel.Exited?.Invoke(tunnel, EventArgs.Empty);
+        };
         try
         {
             process.Start();
@@ -53,11 +77,23 @@ internal sealed class CloudflaredTunnel : IDisposable
         catch { tunnel.Dispose(); throw; }
     }
     string LastLog() { lock (log) return log.Count == 0 ? "" : "Last message: " + log.Last(); }
-    // Account-less tunnels are rate limited per connection; say so instead of showing a raw log line.
-    string ExitReason()
+    internal sealed class Startup
+    {
+        string? url;
+        bool registered;
+        public bool Registered => registered;
+        public string? Read(string line)
+        {
+            url ??= SharePolicy.FindQuickTunnelUrl(line);
+            registered |= line.Contains("Registered tunnel connection", StringComparison.OrdinalIgnoreCase);
+            return registered ? url : null;
+        }
+    }
+
+    Exception ExitReason()
     {
         bool limited; lock (log) limited = log.Any(l => l.Contains("429") || l.Contains("Too Many Requests", StringComparison.OrdinalIgnoreCase));
-        return limited ? "Too many links created from this connection. Wait a few minutes and try again." : "cloudflared exited. " + LastLog();
+        return limited ? new InvalidOperationException("Too many links created from this connection. Wait a few minutes and try again.") : new IOException("cloudflared exited. " + LastLog());
     }
     public string[] RecentLog { get { lock (log) return log.ToArray(); } }
 
@@ -73,6 +109,9 @@ internal sealed class CloudflaredTunnel : IDisposable
         {
             progress?.Invoke("Downloading cloudflared (one time)…");
             using var http = new HttpClient { Timeout = TimeSpan.FromMinutes(5) };
+            using var download = CancellationTokenSource.CreateLinkedTokenSource(cancel);
+            download.CancelAfter(http.Timeout);
+            cancel = download.Token;
             using (var response = await http.GetAsync(Url, HttpCompletionOption.ResponseHeadersRead, cancel))
             {
                 response.EnsureSuccessStatusCode();
@@ -96,7 +135,7 @@ internal sealed class CloudflaredTunnel : IDisposable
 
     public void Dispose()
     {
-        if (disposed) return; disposed = true;
+        if (disposed) return; disposed = true; closed.Cancel();
         try { if (!process.HasExited) { process.Kill(true); process.WaitForExit(3000); } } catch (InvalidOperationException) { } catch (System.ComponentModel.Win32Exception) { }
         process.Dispose(); if (job != IntPtr.Zero) CloseHandle(job);
     }
