@@ -21,6 +21,7 @@ internal sealed class Sharer
     sealed class Share(string file, string token)
     {
         public readonly string File = file, Token = token; public readonly CancellationTokenSource Cancel = new();
+        public readonly Notification Notice = new();
         public string? Copy; public bool Live;
     }
     readonly Dictionary<string, Share> shares = new(StringComparer.OrdinalIgnoreCase);
@@ -41,7 +42,7 @@ internal sealed class Sharer
         if (shares.TryGetValue(file, out var running))
         {
             if (!running.Live) Pending(running, "Still creating link…");
-            else { Stop(running); Host.Notify("Stopped sharing", Path.GetFileName(file)); }
+            else { Stop(running); running.Notice.Show("Stopped sharing", Path.GetFileName(file)); }
             return;
         }
         if (Directory.Exists(file)) { Host.Notify("Could not share", "Folders cannot be shared. Share a file or a ZIP.", error: true); ExitWhenIdle(); return; }
@@ -52,11 +53,11 @@ internal sealed class Sharer
 
     void Pending(Share share, string title)
     {
-        Host.Notify(title, "Click here to cancel.\n" + Path.GetFileName(share.File), click: () =>
+        share.Notice.Show(title, Path.GetFileName(share.File), button: "Cancel", click: () =>
         {
             if (share.Live || share.Cancel.IsCancellationRequested) return;
             Stop(share);
-            Host.Notify("Share cancelled", Path.GetFileName(share.File));
+            share.Notice.Show("Share cancelled", Path.GetFileName(share.File));
         });
     }
 
@@ -67,7 +68,7 @@ internal sealed class Sharer
         var finished = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         try
         {
-            Pending(share, CloudflaredTunnel.Installed ? "Creating link…" : "Downloading cloudflared (55 MB)…");
+            Pending(share, CloudflaredTunnel.Installed ? "Creating link…" : "Setting up sharing…");
             var local = server ??= StartServer();
             // The preview is prepared while Cloudflare assigns the link, but the link never waits for it: until it is
             // done the page is a plain one, and page requests wait for the full one (ShareServer.PageWait).
@@ -85,7 +86,7 @@ internal sealed class Sharer
                     if (tunnel == opening) tunnel = null;
                     Log($"tunnel startup {attempt}: {e.Message}");
                     if (attempt == Attempts || !Retryable(e)) throw;
-                    Pending(share, $"Retrying connection ({attempt + 1}/{Attempts})…");
+                    Log($"Retrying connection ({attempt + 1}/{Attempts})…");
                     await Task.Delay(TimeSpan.FromSeconds(2 * attempt), cancel);
                     continue;
                 }
@@ -96,15 +97,11 @@ internal sealed class Sharer
                 var settle = t.RegisteredAt + TimeSpan.FromSeconds(2.5) - DateTime.UtcNow;
                 if (settle > TimeSpan.Zero) await Task.Delay(settle, cancel);
                 Log($"probing {t.PublicUrl} for {name} (attempt {attempt})");
-                Pending(share, $"Checking link ({attempt}/{Attempts})…");
                 // Cloudflare can register a tunnel a full minute before its DNS record propagates.
                 var limit = TimeSpan.FromSeconds(80);
                 using var checking = CancellationTokenSource.CreateLinkedTokenSource(cancel, t.Closed);
-                var check = ProbeUntilReachableAsync(t.PublicUrl + SharePolicy.PagePath(share.Token), limit, checking.Token);
-                if (await Task.WhenAny(check, Task.Delay(8000, cancel)) != check && !cancel.IsCancellationRequested)
-                    Pending(share, "Waiting for Cloudflare…");
                 string? problem;
-                try { problem = await check; }
+                try { problem = await ProbeUntilReachableAsync(t.PublicUrl + SharePolicy.PagePath(share.Token), limit, checking.Token); }
                 catch (OperationCanceledException) when (t.Closed.IsCancellationRequested) { problem = "tunnel closed"; }
                 cancel.ThrowIfCancellationRequested();
                 if (opening != tunnel || t.HasExited) problem = "tunnel closed";
@@ -115,7 +112,7 @@ internal sealed class Sharer
                     var url = t.PublicUrl + SharePolicy.PagePath(share.Token);
                     bool copied = Host.CopyText(url);
                     Log(copied ? "link copied" : "clipboard unavailable");
-                    if (copied) Host.Notify("Link copied", $"{name}\nShare again to stop. Expires after 20 min idle or 24 h total.");
+                    if (copied) share.Notice.Show("Link copied", name);
                     else RetryCopy(share, url);
                     _ = ExpireAsync(share);
                     _ = FinishAsync(share, local, t.PublicUrl, prepared, finished);
@@ -129,7 +126,7 @@ internal sealed class Sharer
                     CloseTunnel("the Cloudflare link stopped working");
                 }
                 if (attempt == Attempts) throw new InvalidOperationException($"Cloudflare did not provide a working link ({problem}). Try again in a few minutes.");
-                Pending(share, $"Retrying link ({attempt + 1}/{Attempts})…");
+                Log($"Retrying link ({attempt + 1}/{Attempts})…");
                 await Task.Delay(TimeSpan.FromSeconds(2), cancel);
             }
         }
@@ -137,7 +134,7 @@ internal sealed class Sharer
         {
             if (cancel.IsCancellationRequested) return;
             Log($"share failed for {name}: {e}");
-            Stop(share); Host.Notify("Could not share " + name, e.Message, error: true);
+            Stop(share); share.Notice.Show("Could not share " + name, e.Message, error: true);
         }
         finally
         {
@@ -152,10 +149,10 @@ internal sealed class Sharer
 
     void RetryCopy(Share share, string url)
     {
-        Host.Notify("Clipboard busy", "Click here to copy the link again.", click: () =>
+        share.Notice.Show("Clipboard busy", Path.GetFileName(share.File), button: "Copy link", click: () =>
         {
             if (share.Cancel.IsCancellationRequested) return;
-            if (Host.CopyText(url)) Host.Notify("Link copied", Path.GetFileName(share.File));
+            if (Host.CopyText(url)) share.Notice.Show("Link copied", Path.GetFileName(share.File));
             else RetryCopy(share, url);
         });
     }
@@ -242,7 +239,7 @@ internal sealed class Sharer
             var (idle, downloading) = server.Usage(share.Token);
             if (SharePolicy.Expired(DateTime.UtcNow - started, idle, downloading)) break;
         }
-        Stop(share); Host.Notify("Link expired", Path.GetFileName(share.File));
+        Stop(share); share.Notice.Show("Link expired", Path.GetFileName(share.File));
     }
     // Ends a share: its path stops working and its embed copy is deleted.
     void Stop(Share share)
@@ -295,7 +292,7 @@ internal sealed class Sharer
         var t = tunnel; tunnel = null;
         if (t is { IsCompletedSuccessfully: true }) t.Result.Dispose();
         if (reason == null) return;
-        foreach (var share in shares.Values.Where(s => s.Live).ToList()) { Stop(share); Host.Notify("Link ended", $"{Path.GetFileName(share.File)}: {reason}.", error: true); }
+        foreach (var share in shares.Values.Where(s => s.Live).ToList()) { Stop(share); share.Notice.Show("Link ended", $"{Path.GetFileName(share.File)}: {reason}.", error: true); }
     }
     static void TryDelete(string path) { try { System.IO.File.Delete(path); } catch (IOException) { } catch (UnauthorizedAccessException) { } }
 

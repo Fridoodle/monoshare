@@ -3,7 +3,7 @@
        Publishing needs the MSVC linker (Visual Studio Build Tools); build.ps1 puts vswhere on PATH. -->
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
-    <TargetFramework>net10.0-windows</TargetFramework>
+    <TargetFramework>net10.0-windows10.0.19041.0</TargetFramework>
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
@@ -12,7 +12,7 @@
     <WarningsNotAsErrors>NU1903</WarningsNotAsErrors>
     <AssemblyName>monoshare</AssemblyName>
     <RootNamespace>Monoshare</RootNamespace>
-    <Version>0.3.1</Version>
+    <Version>0.3.2</Version>
     <Product>MonoShare</Product>
     <AssemblyTitle>MonoShare</AssemblyTitle>
     <ApplicationIcon>monoshare.ico</ApplicationIcon>
@@ -30,6 +30,13 @@
     <ConcurrentGarbageCollection>false</ConcurrentGarbageCollection>
   </PropertyGroup>
   <ItemGroup>
+    <EmbeddedResource Include="monoshare.ico" LogicalName="monoshare.ico" />
+    <KnownFrameworkReference Update="Microsoft.NETCore.App">
+      <LatestRuntimeFrameworkVersion Condition="'%(TargetFramework)' == 'net10.0' and $([MSBuild]::VersionLessThan('%(LatestRuntimeFrameworkVersion)', '10.0.16'))">10.0.16</LatestRuntimeFrameworkVersion>
+    </KnownFrameworkReference>
+    <KnownILCompilerPack Update="Microsoft.DotNet.ILCompiler">
+      <ILCompilerPackVersion Condition="'%(TargetFramework)' == 'net10.0' and $([MSBuild]::VersionLessThan('%(ILCompilerPackVersion)', '10.0.16'))">10.0.16</ILCompilerPackVersion>
+    </KnownILCompilerPack>
     <InternalsVisibleTo Include="Monoshare.Tests" />
   </ItemGroup>
 </Project>

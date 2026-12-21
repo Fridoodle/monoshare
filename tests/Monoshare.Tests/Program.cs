@@ -8,6 +8,17 @@ void Test(string name, Action body) { try { body(); Console.WriteLine("ok   " + 
 void Equal<T>(T expected, T actual) { if (!EqualityComparer<T>.Default.Equals(expected, actual)) throw new Exception($"expected {expected}, got {actual}"); }
 void True(bool value, string message) { if (!value) throw new Exception(message); }
 
+Test("native notifications escape filenames and reserve the button for pending shares", () =>
+{
+    const string name = "Rock & Roll's cover.png";
+    var xml = System.Xml.Linq.XDocument.Parse(Notification.Content("Creating link…", name, "Cancel").GetXml());
+    Equal(name, xml.Descendants("text").Last().Value);
+    Equal("Cancel", xml.Descendants("action").Single().Attribute("content")?.Value);
+    Equal("true", xml.Descendants("audio").Single().Attribute("silent")?.Value);
+    var done = System.Xml.Linq.XDocument.Parse(Notification.Content("Link copied", name, null).GetXml());
+    Equal(0, done.Descendants("action").Count());
+    Equal("Link copied", done.Descendants("text").First().Value);
+});
 Test("range parsing follows single-range HTTP rules", () =>
 {
     (long, long)? R(string? h, long len, out bool bad) => ShareServer.ParseRange(h, len, out bad); bool u;

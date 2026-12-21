@@ -1,11 +1,11 @@
 ---
-description: What monoshare v0.3.1 does today, how it was verified, and what is not built or not checked yet.
+description: What monoshare v0.3.2 does today, how it was verified, and what is not built or not checked yet.
 ---
-# Status (2026-12-21, v0.3.1)
+# Status (2026-12-21, v0.3.2)
 
 ## Built
 - `src/Monoshare`: one NativeAOT EXE. Running it with no arguments registers the Explorer verb **Share with monoshare** for all users (HKLM, one UAC prompt). `--unregister` removes the verb.
-- Share flow: the link (`https://<random>.trycloudflare.com/<token>`) is copied to the clipboard and a non-activating popup appears. The link stays online while it is used: it ends 20 min after the last request, never during a download, and after 24 h at most. Sharing the same file again stops a live link. While connecting, it shows progress. Click the pending popup to cancel.
+- Share flow: the link (`https://<random>.trycloudflare.com/<token>`) is copied to the clipboard and a native Windows notification appears. The link stays online while it is used: it ends 20 min after the last request, never during a download, and after 24 h at most. Sharing the same file again stops a live link. While connecting, it shows progress. Use the Cancel button in the progress notification. Windows controls banner visibility.
 - Pages by kind:
   - video: player, thumbnail `og:image`, `og:video`. A small MP4 is embedded as is; anything else gets the Media Foundation embed copy.
   - image: `og:image` is the image itself, or the shell thumbnail for HEIC, BMP, TIFF and images over 8 MB.
@@ -30,7 +30,7 @@ description: What monoshare v0.3.1 does today, how it was verified, and what is 
 
 ## Not checked or not built
 - The View button (`?view`) is unit-tested only: no live tunnel run or browser check of PDF and sandboxed HTML yet.
-- The look of the new popup on screen, and how Discord renders the embed (including the audio still-picture embed).
+- Native notification button activation and how Discord renders the embed (including the audio still-picture embed).
 - Folder sharing, a top-level Windows 11 menu entry, and code signing.
 - The setup EXE was built but never run: install, the Program Files verb and uninstall are untested.
 - Link time (2026-12-09): a fresh tunnel takes ~8-10 s (5 s for Cloudflare to assign the host, 1 s to register, 2.5 s settle, probe). monoshare now keeps its tunnel 30 min after the last share like MonoClip, so a share within that window gets its link in ~0.5 s (live-checked). Live-checked: a warm-tunnel share of a 21 MB MKV copied the link in 0.5 s, and the page GET waited ~7 s for the embed copy, then carried `og:video`. On 2026-12-21 a registered tunnel took about a minute to recover from HTTP 530. The probe now allows 80 s per attempt. A separate live test fetched a synthetic page. An isolated run with clipboard writes stubbed verified the cold-start, repeated Share, link-ready and stop popup sequence. A Windows reboot was not tested.

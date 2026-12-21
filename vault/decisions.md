@@ -31,3 +31,4 @@ Format: `- YYYY-MM-DD: decision. Why: reason.` Newest at the bottom.
 - 2026-12-09: Released v0.3.0 on GitHub (instant links, 30 min warm tunnel, 20 s probe window) with the setup EXE and portable ZIP. The setup EXE was again not run before release.
 - 2026-12-21: Use a non-activating popup independent of Explorer. Repeat Share shows progress until the link is live, then stops it. Click the progress popup to cancel.
 - 2026-12-21: Retry transient startup failures with HTTP/2 fallback and allow 80 seconds for a registered tunnel to become reachable. Require two successes on one network family. Preserve live shares when another probe fails.
+- 2026-12-21: Replaced the custom popup with Windows notifications at the user's request. Each share uses a single tagged entry with silent progress and a short result. Intermediate connection steps stay in the log.

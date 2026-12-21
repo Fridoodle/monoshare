@@ -10,7 +10,7 @@ Right-click file sharing for Windows. Pick **Share with MonoShare** on any file,
 - Videos get a player and a Discord/web preview. Large or non-MP4 videos get a small preview copy made on the GPU (Media Foundation).
 - Images get an image preview. Other files get a download page.
 - Your IP stays hidden behind Cloudflare. Downloads resume (HTTP Range) and connections are capped.
-- A small popup shows progress. There is no permanent tray icon or background service.
+- Windows shows a quiet progress notification. There is no permanent tray icon or background service.
 - One small NativeAOT EXE, no runtime to install, no telemetry.
 
 ## Install
@@ -24,7 +24,7 @@ On Windows 11 the entry is under **Show more options** (or Shift+right-click).
 ## Usage
 
 1. Right-click a file and pick **Share with MonoShare**.
-2. A popup shows progress. Choosing Share again while connecting shows the current status. Click the popup to cancel.
+2. A Windows notification shows progress. Choose **Cancel** to stop connecting. Choosing Share again while connecting shows the current status.
 3. When **Link copied** appears, paste the link. Share the same file again to stop sharing it.
 
 A link ends 20 minutes after its last request (never during a download) and after 24 hours at most. MonoShare keeps the tunnel ready for 30 minutes after the last share.
